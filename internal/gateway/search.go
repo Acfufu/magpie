@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -101,7 +100,7 @@ func searchFor(ctx context.Context) *CallFor {
 // can search for it. Never for magpie's own searcher request, which is
 // the provider's search.
 func magpieSearches(ctx context.Context, p provider.Provider) bool {
-	return !searching(ctx) && settings.Load().SearchAll && canSearchFor(p)
+	return !searching(ctx) && settings.Shared().SearchAll && canSearchFor(p)
 }
 
 // searchesItself says whether the provider searches the web by itself when
@@ -144,7 +143,34 @@ func googleAccount(p provider.Provider) bool {
 // only a request that declares none (searchesFor). One that does is given
 // magpie's search, which the account answers itself (ownSearcher, #757).
 func codeAssistSearches(p provider.Provider, proto provider.Protocol, model string) bool {
-	return proto == provider.CodeAssist && googleAccount(p) && searchModel(model)
+	return proto == provider.CodeAssist && (googleAccount(p) || googlePlugin(p)) && searchModel(model)
+}
+
+// googlePlugin is a plugin whose models are spoken to on Code Assist
+// (its npm @ai-sdk/google) at Google's own host: the Antigravity plugin's
+// account asks daily-cloudcode-pa.googleapis.com, which runs googleSearch
+// for Gemini as a built-in Google sign-in's Code Assist does. Left to
+// magpie's search, a Gemini client's googleSearch never reached it, and
+// the web_search function magpie offered in its place kept the client's
+// URL context out too (daoche_wuzui on X). A plugin at another host is
+// not known to.
+func googlePlugin(p provider.Provider) bool {
+	if !p.IsPlugin() || p.Base(provider.CodeAssist) == "" {
+		return false
+	}
+	h := strings.ToLower(provider.HostOf(p.PluginAPI()))
+	return h == "googleapis.com" || strings.HasSuffix(h, ".googleapis.com")
+}
+
+// geminiKeySearches is a provider asked with a key at Google AI Studio's
+// Gemini API, the Google Gemini preset's beside its OpenAI-compatible one
+// (provider.AIStudioGemini; cocoasoda on Discord): Gemini runs googleSearch
+// there for a request that declares no function, as on Code Assist. One
+// that does — Codex's every turn, Claude Code's — is given magpie's search,
+// which the provider answers itself (searchesOwn), so the searches spend
+// the user's own Gemini API credit. No other vendor's API is read as one.
+func geminiKeySearches(p provider.Provider) bool {
+	return p.Account == nil && !p.IsPlugin() && !p.IsVertex() && searchesItself(p, provider.Gemini)
 }
 
 // searchModel is a model Code Assist runs googleSearch for: Gemini's, not
@@ -157,6 +183,9 @@ func searchModel(model string) bool {
 // searchesFor is searchesItself for one request: a Google sign-in's Gemini
 // searches by itself only for a request without function tools.
 func searchesFor(p provider.Provider, proto provider.Protocol, model string, req *Request) bool {
+	if proto == provider.Gemini && geminiKeySearches(p) {
+		return searchModel(model) && (len(req.Tools) == 0 || req.ToolChoice == "none")
+	}
 	if searchesModel(p, proto, model) {
 		return true
 	}
@@ -271,7 +300,7 @@ var searchHosts = map[provider.Protocol][]string{
 func searchAsked(proto provider.Protocol, body []byte) bool {
 	// bytes, not string(body): each conversion copied the whole body, three
 	// times a request (a 200KB body: 640KB and 3ms)
-	if !bytes.Contains(body, []byte("web_search")) && !bytes.Contains(body, []byte("oogle_search")) && !bytes.Contains(body, []byte("googleSearch")) {
+	if !bodyHas(body, "web_search") && !bodyHas(body, "oogle_search") && !bodyHas(body, "googleSearch") {
 		return false
 	}
 	req, err := parse(proto, body)
@@ -292,7 +321,7 @@ func searchedForIt(ctx context.Context, p provider.Provider, from provider.Proto
 // themselves, with a small model of theirs, as searching needs no more.
 // An explicit "off" leaves only the search APIs.
 func searcher() (provider.Provider, string, bool) {
-	if settings.Load().Searcher == "off" {
+	if settings.Shared().Searcher == "off" {
 		return provider.Provider{}, "", false
 	}
 	if p, m, why := chosenSearcher(); why == "" && p != nil {
@@ -309,7 +338,7 @@ func searcher() (provider.Provider, string, bool) {
 func searchRank(p provider.Provider) int {
 	p.Searches = false
 	switch {
-	case p.Account != nil && p.Account.Agent == "claude":
+	case claudeAccount(p):
 		return 0
 	case p.Account != nil && p.Account.Agent == "codex":
 		return 1
@@ -325,8 +354,9 @@ func searchRank(p provider.Provider) int {
 		return 4
 	case partSearcher(p) && slices.ContainsFunc(p.Available(), func(m catalog.Model) bool { return searchesAlone(p, m.ID) }):
 		return 4
-	case googleAccount(p):
-		// Gemini on a Google sign-in, by googleSearch (#757)
+	case googleAccount(p), geminiKeySearches(p):
+		// Gemini on a Google sign-in (#757) or an AI Studio key
+		// (cocoasoda on Discord), by googleSearch
 		return 5
 	case remoteSearchesAny(p):
 		// another magpie, with the models it searches natively for
@@ -370,19 +400,39 @@ func autoSearcher() (provider.Provider, string, bool) {
 func autoSearcherReady() (provider.Provider, string, bool, bool) {
 	var best provider.Provider
 	var model string
-	top, bestReady := -1, false
+	top, bestReady, have := 0, false, false
+	// the provider the pick is held to goes before every other of its
+	// readiness (heldPick, auto_picks.go): one added later, a Claude
+	// account's first of all, doesn't take the searches over
+	held, heldServes := heldPick(slotSearcher), false
 	for _, p := range provider.All() {
 		r := searchRank(p)
-		if r < 0 || !p.On() || (bestReady && r >= top) {
+		if r < 0 || !p.On() {
+			continue
+		}
+		if held != "" && p.ID == held {
+			r = -1
+		}
+		if have && bestReady && r >= top {
 			continue
 		}
 		m, ready := searcherReady(p)
-		if m == "" || top >= 0 && (bestReady && !ready || ready == bestReady && r >= top) {
+		if m != "" && r == -1 {
+			heldServes = true
+		}
+		if m == "" || have && (bestReady && !ready || ready == bestReady && r >= top) {
 			continue
 		}
-		best, model, top, bestReady = p, m, r, ready
+		if codexSearches(p) {
+			// by the backend's search, which spends no model's tokens
+			m = codexSearchModel
+		}
+		best, model, top, bestReady, have = p, m, r, ready, true
 	}
-	return best, model, bestReady, top >= 0
+	if have {
+		settlePick(slotSearcher, held, heldServes, best.ID)
+	}
+	return best, model, bestReady, have
 }
 
 // Why the searcher Settings names isn't used, and magpie picks one itself.
@@ -399,7 +449,7 @@ const (
 // its small model, as when none is named. Nil when none is named or
 // provider search is explicitly off.
 func chosenSearcher() (*provider.Provider, string, string) {
-	return namedSearcher(settings.Load().Searcher)
+	return namedSearcher(settings.Shared().Searcher)
 }
 
 // namedSearcher is chosenSearcher of v, a searcher as Settings writes it.
@@ -423,6 +473,9 @@ func namedSearcher(v string) (*provider.Provider, string, string) {
 	case provider.KimiCodeSearch(p) != "":
 		// it searches with no model
 		return &p, "", ""
+	case model == codexSearchModel && codexSearches(p):
+		// by the ChatGPT backend's search
+		return &p, codexSearchModel, ""
 	}
 	if model != "" && slices.ContainsFunc(searcherModels(p), func(m catalog.Model) bool { return m.ID == model }) && searchableModel(p, model) {
 		return &p, model, ""
@@ -459,7 +512,7 @@ func Searchers() []SearcherChoice {
 		if len(ms) == 0 {
 			continue
 		}
-		out = append(out, SearcherChoice{Provider: p, Small: searcherModel(p), Models: ms, rank: r, ManualOnly: manualOnly, Own: googleAccount(p)})
+		out = append(out, SearcherChoice{Provider: p, Small: searcherModel(p), Models: ms, rank: r, ManualOnly: manualOnly, Own: googleAccount(p) || geminiKeySearches(p), Search: codexSearches(p)})
 	}
 	slices.SortStableFunc(out, func(a, b SearcherChoice) int { return cmp.Compare(a.rank, b.rank) })
 	return out
@@ -494,9 +547,13 @@ type SearcherChoice struct {
 	// Service is a Kimi Code plan, which searches by its search service,
 	// with no model (and no Small or Models)
 	Service bool
-	// Own is a Google sign-in, whose Gemini searches for the provider's
-	// own models first, whoever is named (ownSearcher)
+	// Own is a Google sign-in or an AI Studio key, whose Gemini searches
+	// for the provider's own models first, whoever is named (ownSearcher)
 	Own bool
+	// Search is a ChatGPT account, which searches by the ChatGPT backend's
+	// search besides its models ("<provider>/@search", codexSearchModel):
+	// magpie's own pick, and what it asks when another fails
+	Search bool
 }
 
 // RelaysSaidToSearch are the providers on that are said to search by
@@ -528,7 +585,8 @@ func smallModel(p provider.Provider, keep func(catalog.Model) bool) string {
 // ready true; else smallModel of them all, and ready false. A model out
 // of its allowance is only picked when every other is (#1801: Image
 // recognition kept describing with an account out of its allowance, each
-// image refused 429).
+// image refused 429), and so is one whose every account has to be signed
+// in again (provider.SignInNeeded).
 func smallReady(p provider.Provider, keep func(catalog.Model) bool, from provider.Protocol) (string, bool) {
 	c, ready := smallReadyOf(p, smallCands(p, keep), from)
 	return c.id, ready
@@ -546,7 +604,10 @@ func smallReadyOf(p provider.Provider, cs []smallCand, from provider.Protocol) (
 	now := time.Now()
 	for _, c := range cs {
 		if _, spent := spentModel(p, c.id, from, now); !spent {
-			return c, true
+			// every account of p signed out, none is asked: a Claude
+			// sign-in Anthropic refused stayed Image recognition's first
+			// pick, and each image failed on it (@freefcw on X)
+			return c, !p.SignInNeeded()
 		}
 	}
 	return cs[0], false
@@ -587,6 +648,21 @@ func smallCands(p provider.Provider, keep func(catalog.Model) bool) []smallCand 
 				continue
 			}
 		}
+		if m.ID == provider.CodexAutoReview {
+			// Codex's reviewer, priced free for the reviews it runs, not
+			// a model to ask anything else of
+			continue
+		}
+		if m.Price == nil {
+			// a subscription's list carries no prices: Codex's starts
+			// with its flagship, gpt-6.1-sol, which every search and
+			// every image was asked of while gpt-6-luna sat below it
+			// (lucy_85908 on Discord). Its list price, as the Usage
+			// page counts it, says which is the cheap one
+			if pr, ok := p.ListPrice(m.ID); ok {
+				m.Price = &pr
+			}
+		}
 		ms = append(ms, m)
 	}
 	return rankSmall(ms)
@@ -613,6 +689,10 @@ func keptSmallCands(p provider.Provider, kind string, keep func(catalog.Model) b
 	return smallKept.get(k, func() []smallCand { return smallCands(p, keep) })
 }
 
+// smallWords name a vendor's small tier: GPT-6's is Luna, the list has
+// no mini (#604).
+var smallWords = []string{"haiku", "mini", "flash", "luna"}
+
 // rankSmall is ms in the order smallModel picks them, each one's pick of
 // those after it: on a router, a model of the big vendors first; then a
 // small one; then the cheaper; then the one listed first.
@@ -633,7 +713,7 @@ func rankSmall(ms []catalog.Model) []smallCand {
 		}
 		rs[i] = ranked{smallCand{m.ID, cost},
 			ok && !slices.Contains([]string{"anthropic", "openai", "google", "x-ai"}, v),
-			!strings.Contains(l, "haiku") && !strings.Contains(l, "mini") && !strings.Contains(l, "flash")}
+			!slices.ContainsFunc(smallWords, func(w string) bool { return strings.Contains(l, w) })}
 	}
 	slices.SortStableFunc(rs, func(a, b ranked) int {
 		if c := falseFirst(a.router, b.router); c != 0 {
@@ -675,7 +755,7 @@ func searcherReady(p provider.Provider) (string, bool) {
 	// what searchableModel says of a model is the model's and the
 	// provider's list's, which keptSmallCands is kept by
 	var keep func(catalog.Model) bool
-	if googleAccount(p) || p.IsRemoteMagpie() || partSearcher(p) {
+	if googleAccount(p) || geminiKeySearches(p) || p.IsRemoteMagpie() || partSearcher(p) {
 		keep = func(m catalog.Model) bool { return searchableModel(p, m.ID) }
 	}
 	c, ready := smallReadyOf(p, keptSmallCands(p, "search", keep), provider.Anthropic)
@@ -709,17 +789,18 @@ func (s *Server) webSearch(ctx context.Context, query string) (string, []Hit, er
 	// is set to (#1522: Codex asked while a "direct" provider served the
 	// turn dialed chatgpt.com directly)
 	ctx = netproxy.With(ctx, "")
+	ctx, query = searchScoped(ctx, query)
 	if !searchServed() {
 		return "", nil, errSearchOff
 	}
-	if settings.Load().Searcher == "off" {
+	if settings.Shared().Searcher == "off" {
 		if len(provider.SearchAPIs()) == 0 {
 			return "", nil, errNoSearcher
 		}
 		return s.apiSearch(ctx, query)
 	}
 	var errs []error
-	apiFirst := settings.Load().SearchFirst == settings.SearchFirstAPI && len(provider.SearchAPIs()) > 0
+	apiFirst := settings.Shared().SearchFirst == settings.SearchFirstAPI && len(provider.SearchAPIs()) > 0
 	if apiFirst {
 		said, hits, err := s.apiSearch(ctx, query)
 		if err == nil {
@@ -756,7 +837,7 @@ func (s *Server) webSearch(ctx context.Context, query string) (string, []Hit, er
 var errNoSearcher = errors.New("no provider that can search the web, nor a search API, is set up in magpie")
 
 // errSearchOff is a search asked of magpie while plugins/search is off.
-var errSearchOff = errors.New("magpie's web search is off: turn the Web search plugin on in magpie's Settings → Plugins")
+var errSearchOff = errors.New("magpie's web search is off: turn Web search on in magpie's Plugins › Built-in")
 
 // searchServed is whether plugins/search serves magpie's web search here
 // (the gateway's tool point, gwtool): off, magpie neither offers its
@@ -771,10 +852,16 @@ const searchersInTurn = 3
 // modelSearch searches the web with the searcher's model; one magpie
 // picked that fails or finds nothing gives way to the next searcher magpie
 // would pick, all of them within searchWaitMost. One Settings names gives
-// way to none: the search APIs, when set up, search in its place
-// (webSearch), and Settings says it didn't search (SearcherFailed). Handed
-// on, a search for Grok, picked, went to Codex's gpt-6-astra, a pricier
-// model the user hadn't picked, on every search (Gearclickist on Discord).
+// way to those named after it (SearcherThen), and, when it can't serve at
+// all — out of its allowance, refused for its quota, credit or rate
+// (errCantServe) — to the searchers magpie would pick in turn: a Codex
+// account named to search for Cursor's models, used up, broke every
+// search of the turns Cursor took over from it (pedestrianz, plugins#635).
+// One that answered without searching or found nothing gives way to no
+// other: the search APIs, when set up, search in its place (webSearch),
+// and Settings says it didn't search (SearcherFailed). Handed on, a search
+// for Grok, picked, went to Codex's gpt-6-astra, a pricier model the user
+// hadn't picked, on every search (Gearclickist on Discord).
 func (s *Server) modelSearch(ctx context.Context, query string) (string, []Hit, error) {
 	p, model, ok := searcher()
 	if !ok {
@@ -782,12 +869,12 @@ func (s *Server) modelSearch(ctx context.Context, query string) (string, []Hit, 
 	}
 	ctx, cancel := sideDeadline(context.WithValue(ctx, searchingKey{}, true), "search", searchTimeout, searchWaitMost)
 	defer cancel()
-	type pick struct{ id, model string }
-	tried := []pick{{p.ID, model}}
+	tried := []searchPick{{p.ID, model}}
 	var said string
 	var hits []Hit
 	// one magpie picked that is out of its allowance isn't asked: it
-	// would only be refused again (#1801); one the Settings name is
+	// would only be refused again (#1801); one the Settings name is, and
+	// its refusal, as one out of its allowance, hands it on (errCantServe)
 	err := searcherSpent(p, model)
 	cp, _, why := chosenSearcher()
 	named := why == "" && cp != nil && cp.ID == p.ID
@@ -799,7 +886,7 @@ func (s *Server) modelSearch(ctx context.Context, query string) (string, []Hit, 
 	}
 	if named {
 		// those Settings names after it, in their order (SearcherThen),
-		// and no other
+		// then, when it can't serve, those magpie would pick
 		instead, first := "", err
 		if err != nil && ctx.Err() == nil {
 			for _, v := range settings.Load().SearcherThen {
@@ -811,12 +898,23 @@ func (s *Server) modelSearch(ctx context.Context, query string) (string, []Hit, 
 					ctx = searchingInstead(ctx, p, model, first)
 				}
 				instead = searcherOf(*q, m)
+				tried = append(tried, searchPick{q.ID, m})
 				var next error
 				if said, hits, next = s.searchBy(ctx, *q, m, query, searchEffort(*q, m)); next == nil {
 					err = nil
 					break
 				}
 				err = errors.Join(err, next)
+			}
+			if err != nil && errors.Is(first, errCantServe) && ctx.Err() == nil {
+				if instead == "" {
+					ctx = searchingInstead(ctx, p, model, first)
+				}
+				var by string
+				said, hits, by, err = s.searchInTurn(ctx, query, tried, err, len(tried)+searchersInTurn-1)
+				if err == nil {
+					instead = by
+				}
 			}
 			if err == nil {
 				// what Settings says is the first's failure, and who
@@ -834,48 +932,85 @@ func (s *Server) modelSearch(ctx context.Context, query string) (string, []Hit, 
 			namedFailed(p, model, first, "")
 		}
 		if err != nil {
-			if len(settings.Load().SearcherThen) > 0 {
-				return "", nil, fmt.Errorf("%w (the searchers picked in Settings › Web search, in their order: no other provider searches in their place)", err)
+			switch {
+			case errors.Is(first, errCantServe):
+				return "", nil, fmt.Errorf("%w (no other provider could search in its place)", err)
+			case len(settings.Load().SearcherThen) > 0:
+				return "", nil, fmt.Errorf("%w (the searchers picked in Settings › Models › Web search, in their order: no other provider searches in their place)", err)
 			}
-			return "", nil, fmt.Errorf("%w (the searcher picked in Settings › Web search: no other provider searches in its place)", err)
+			return "", nil, fmt.Errorf("%w (the searcher picked in Settings › Models › Web search: no other provider searches in its place)", err)
 		}
 		return said, hits, nil
 	}
-	// the others in turn, those with allowance left first
+	if err != nil && ctx.Err() == nil {
+		ctx = searchingInstead(ctx, p, model, err)
+		said, hits, _, err = s.searchInTurn(ctx, query, tried, err, searchersInTurn)
+	}
+	return said, hits, err
+}
+
+// turnModel is what c searches with when magpie picks it: a ChatGPT
+// account by the backend's search, another by its small model.
+func turnModel(c SearcherChoice) string {
+	if c.Search {
+		return codexSearchModel
+	}
+	return c.Small
+}
+
+// searchPick is a searcher a search was asked of.
+type searchPick struct{ id, model string }
+
+// searchInTurn asks the searchers magpie would pick (Searchers), those
+// with allowance left first, of a provider not tried yet, until one
+// searches or most have been tried in all: what it found, and which
+// searched (searcherOf). err is the failures so far, which the new ones
+// join.
+func (s *Server) searchInTurn(ctx context.Context, query string, tried []searchPick, err error, most int) (string, []Hit, string, error) {
 	var turn, spent []SearcherChoice
 	for _, c := range Searchers() {
 		if c.ManualOnly || c.Small == "" {
 			continue
 		}
-		if searcherSpent(c.Provider, c.Small) != nil {
+		if searcherSpent(c.Provider, turnModel(c)) != nil {
 			spent = append(spent, c)
 		} else {
 			turn = append(turn, c)
 		}
 	}
 	for _, c := range append(turn, spent...) {
-		if err == nil || ctx.Err() != nil || len(tried) >= searchersInTurn {
+		if ctx.Err() != nil || len(tried) >= most {
 			break
 		}
-		if slices.ContainsFunc(tried, func(t pick) bool { return t.id == c.Provider.ID }) {
+		if slices.ContainsFunc(tried, func(t searchPick) bool { return t.id == c.Provider.ID }) {
 			continue
 		}
-		if len(tried) == 1 {
-			ctx = searchingInstead(ctx, p, model, err)
-		}
-		tried = append(tried, pick{c.Provider.ID, c.Small})
-		next := searcherSpent(c.Provider, c.Small)
+		m := turnModel(c)
+		tried = append(tried, searchPick{c.Provider.ID, m})
+		next := searcherSpent(c.Provider, m)
 		if next == nil {
-			said, hits, next = s.searchWith(ctx, c.Provider, c.Small, query, searchEffort(c.Provider, c.Small))
+			var said string
+			var hits []Hit
+			if said, hits, next = s.searchBy(ctx, c.Provider, m, query, searchEffort(c.Provider, m)); next == nil {
+				return said, hits, searcherOf(c.Provider, m), nil
+			}
 		}
-		if next != nil {
-			err = errors.Join(err, next)
-		} else {
-			err = nil
-		}
+		err = errors.Join(err, next)
 	}
-	return said, hits, err
+	return "", nil, "", err
 }
+
+// errCantServe is a searcher that can't serve a search now: every account
+// or key of it out of its allowance (searcherSpent), or the search refused
+// for its quota, credit or rate (searchWith). It is the provider's state,
+// not what it does with a search, so another searches in its place.
+var errCantServe = errors.New("can't search now")
+
+// cantServe is err, a searcher's own error, said to be errCantServe
+// without changing what it says.
+type cantServe struct{ error }
+
+func (c cantServe) Unwrap() []error { return []error{c.error, errCantServe} }
 
 // lastNamedFail is the last search the searcher Settings names didn't
 // make, for Settings to say (SearcherFailed); cleared when it searches.
@@ -943,9 +1078,10 @@ func SearcherFailed() (SearchFailure, bool) {
 
 // searcherSpent is why a searcher's model isn't asked: every account or
 // key of it is out of its allowance (spentModel). nil when it has
-// allowance, or searches with no model (a Kimi Code plan's service).
+// allowance, or searches with no model (a Kimi Code plan's service, a
+// ChatGPT account by the backend's search).
 func searcherSpent(p provider.Provider, model string) error {
-	if model == "" || provider.KimiCodeSearch(p) != "" {
+	if model == "" || model == codexSearchModel || provider.KimiCodeSearch(p) != "" {
 		return nil
 	}
 	back, spent := spentModel(p, model, provider.Anthropic, time.Now())
@@ -956,7 +1092,7 @@ func searcherSpent(p provider.Provider, model string) error {
 	if !back.IsZero() {
 		when = " until " + heldClock(back, time.Now())
 	}
-	return fmt.Errorf("%s/%s: out of its allowance%s, not asked", p.ID, model, when)
+	return cantServe{fmt.Errorf("%s/%s: out of its allowance%s, not asked", p.ID, model, when)}
 }
 
 // searchingInstead is ctx with its web search's CallFor saying that the
@@ -1036,7 +1172,12 @@ func (s *Server) searchWith(ctx context.Context, p provider.Provider, model, que
 		if t, ok := sideTimeout(ctx); ok {
 			msg = t.Error()
 		}
-		return "", nil, fmt.Errorf("%s/%s: %s", p.ID, model, msg)
+		err := fmt.Errorf("%s/%s: %s", p.ID, model, msg)
+		switch failure(w.Code, w.Body.Bytes()) {
+		case failQuota, failCredit, failRate:
+			err = cantServe{err}
+		}
+		return "", nil, err
 	}
 	var text strings.Builder
 	var sources []string
@@ -1176,16 +1317,24 @@ func textCallRound(tools []Tool, ask round) round {
 }
 
 // searchReply answers req through ask, running the searches its model
-// asks for and asking it again with what they found; the client sees one
-// reply. The first round's failure is a status, as another provider may
-// take over.
-func (s *Server) searchReply(w http.ResponseWriter, r *http.Request, from provider.Protocol, name string, req *Request, usage *Usage, ask round) (int, string) {
-	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), searchForKey{}, &CallFor{Agent: callerOf(r).agent, Model: unprefixed(req.Model)}))
+// asks for (when search) and the advisor calls (req.Advisor,
+// advisor_serve.go), and asking it again with what they gave; the client
+// sees one reply. The first round's failure is a status, as another
+// provider may take over.
+func (s *Server) searchReply(w http.ResponseWriter, r *http.Request, from provider.Protocol, name string, req *Request, usage *Usage, ask round, search bool) (int, string) {
+	ctx, cancel := context.WithCancel(withWebAccess(context.WithValue(r.Context(), searchForKey{}, &CallFor{Agent: callerOf(r).agent, Model: unprefixed(req.Model)}), req.WebAccess))
 	defer cancel()
 	q := *req
-	q.WebSearch = false
-	tool := searchTool(q.Tools)
-	q.Tools = append(slices.Clone(q.Tools), tool)
+	q.Tools = slices.Clone(q.Tools)
+	var tool Tool
+	if search {
+		q.WebSearch = false
+		tool = searchTool(q.Tools)
+		q.Tools = append(q.Tools, tool)
+	}
+	if q.Advisor != "" {
+		q.Tools = append(q.Tools, advisorToolDef())
+	}
 	q.Messages = slices.Clone(q.Messages)
 	ask = textCallRound(q.Tools, ask)
 	first, status, msg := ask(ctx, &q)
@@ -1211,6 +1360,10 @@ func (s *Server) searchRounds(ctx context.Context, q *Request, tool string, in <
 	}
 	var before, this Usage
 	started, said := false, false
+	ours := func(name string) bool {
+		return name != "" && name == tool || q.Advisor != "" && name == advisorTool
+	}
+	advised := 0 // the advisor's calls so far
 	for n := 1; ; n++ {
 		var col collector
 		mine, theirs, gap := false, false, said
@@ -1226,8 +1379,11 @@ func (s *Server) searchRounds(ctx context.Context, q *Request, tool string, in <
 			col.add(ev)
 			switch ev.Kind {
 			case KStart:
+				// a round's prompt is told, the rounds before billed as
+				// the reply's Deferred (after)
 				this = ev.Usage
-				ev.Usage = ev.Usage.plus(before, false)
+				ev.Usage = ev.Usage.after(before, false)
+				ev.Usage.restart = started
 				if started {
 					ev = Event{Kind: KUsage, Usage: ev.Usage}
 				}
@@ -1244,7 +1400,7 @@ func (s *Server) searchRounds(ctx context.Context, q *Request, tool string, in <
 				}
 				said = said || ev.Text != ""
 			case KToolStart:
-				mine = ev.Name == tool
+				mine = ours(ev.Name)
 				theirs = theirs || !mine
 				if mine {
 					continue
@@ -1266,12 +1422,18 @@ func (s *Server) searchRounds(ctx context.Context, q *Request, tool string, in <
 		}
 		res := col.finish()
 		var calls []Part
+		var at []int // where in the reply each call is
 		for i, p := range res.Parts {
-			if p.Kind == ToolCall && p.Name == tool {
+			if p.Kind == ToolCall && ours(p.Name) {
 				if p.ID == "" {
-					res.Parts[i].ID = fmt.Sprintf("call_search_%d_%d", n, i)
+					kind := "search"
+					if p.Name == advisorTool && p.Name != tool {
+						kind = advisorTool
+					}
+					res.Parts[i].ID = fmt.Sprintf("call_%s_%d_%d", kind, n, i)
 				}
 				calls = append(calls, res.Parts[i])
+				at = append(at, i)
 			}
 		}
 		// a reply that calls the client's tools goes to the client: it
@@ -1287,6 +1449,13 @@ func (s *Server) searchRounds(ctx context.Context, q *Request, tool string, in <
 		searches := make([]Event, len(calls))
 		var wg sync.WaitGroup
 		for i, c := range calls {
+			if c.Name == advisorTool && c.Name != tool {
+				// the advisor, in order, each seeing what the model
+				// said before it
+				advised++
+				results[i], searches[i] = s.adviceRound(ctx, q, res.Parts[:at[i]], c, advised)
+				continue
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -1318,7 +1487,7 @@ func (s *Server) searchRounds(ctx context.Context, q *Request, tool string, in <
 		}
 		// the client hears of the searches as its provider's own
 		for _, ev := range searches {
-			if ev.Kind == KSearch && !send(ev) {
+			if (ev.Kind == KSearch || ev.Kind == KAdvice) && !send(ev) {
 				return
 			}
 		}
@@ -1360,10 +1529,13 @@ func (s *Server) askTranslated(p provider.Provider, to provider.Protocol, model 
 			return nil, 502, p.Name + " " + didNotStream + ": " + provider.APIError(b, "unexpected reply")
 		}
 		events := make(chan Event, 16)
+		// read here, on the request's goroutine: the reader below can
+		// outlive the request (#5973)
+		every, gap := keepaliveEvery, keepaliveGap
 		go func() {
 			defer close(events)
 			defer res.Body.Close()
-			dec := decoderFor(p, actual)
+			dec := decoderFor(p, actual, q.Tools)
 			send := func(ev Event) error {
 				select {
 				case events <- ev:
@@ -1378,8 +1550,8 @@ func (s *Server) askTranslated(p provider.Provider, to provider.Protocol, model 
 			// provider says nothing at all, as streamTranslated's client
 			// does (keepThroughSilence)
 			var mu sync.Mutex
-			heard, stopKeep := keepThroughSilence(&mu, func() {
-				if failed == nil && time.Since(told) >= keepaliveEvery/2 {
+			heard, stopKeep := keepThroughSilence(every, &mu, func() {
+				if failed == nil && time.Since(told) >= every/2 {
 					failed = send(Event{Kind: KAlive})
 					told = time.Now()
 				}
@@ -1404,7 +1576,7 @@ func (s *Server) askTranslated(p provider.Provider, to provider.Protocol, model 
 				// a provider still queued or thinking — keepalives,
 				// response.in_progress — is heard from with nothing to
 				// translate: the reader hears that it goes on (#2316)
-				if failed == nil && time.Since(told) >= keepaliveGap {
+				if failed == nil && time.Since(told) >= gap {
 					failed = send(Event{Kind: KAlive})
 					told = time.Now()
 				}
